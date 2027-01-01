@@ -1,7 +1,7 @@
 # Homeserver reachability check
 
 A Route53 health check + CloudWatch alarm + SNS email alert: checks
-`https://jkandler.de/` (the bare apex — dyndns's home-network-managed
+`http://jkandler.de/` (the bare apex — dyndns's home-network-managed
 DNS record, not `www.jkandler.de`) every 30 seconds from AWS's global
 network, and emails `alert_email` if it stops responding (and again when
 it recovers).
@@ -16,7 +16,7 @@ and Loki on the host, Grafana and Alertmanager in k3s (`home-infra`'s
 cost for something hardware already paid for does for free. But monitoring
 that lives entirely on the homeserver can't tell you the homeserver itself
 is unreachable. This is that one external, independent check — small,
-cheap (~$0.50-1/month), and specifically placed outside the thing it's
+cheap (~$0.75/month), and specifically placed outside the thing it's
 watching.
 
 ## Why the bare apex, not `www.jkandler.de`
@@ -25,8 +25,8 @@ watching.
 independent of the home network. Checking it would test AWS's own
 reachability, not the homeserver's. `jkandler.de` (bare) is the
 DynDNS-managed record pointing at the home IP; checking it, and getting a
-response at all (even the 301 redirect to `www` that Traefik serves for
-it), confirms the home network, DynDNS record, and Traefik are all
+response at all (even the 301 redirect to HTTPS that Traefik serves on
+port 80), confirms the home network, DynDNS record, and Traefik are all
 actually working end-to-end.
 
 ## Timing and what it doesn't cover
@@ -37,21 +37,30 @@ checkers report it healthy. The alarm fires on the first minute whose
 minimum is 0, so the email arrives roughly 2-3 minutes into an outage, and
 outages shorter than that may not alert at all. A 2xx or 3xx within the
 timeout counts as healthy, so Traefik's redirect is enough: a single broken
-service behind it doesn't trip this check, and Route53 doesn't validate the
-TLS certificate. Both are covered by the homeserver's own blackbox probes.
+service behind it or a bad TLS certificate doesn't trip this check. Both are
+covered by the homeserver's own blackbox probes. A lost forwarding of port 443
+alone, with port 80 still working, doesn't trip it either.
 
-## Why us-east-1, with its own KMS key
+## Why plain HTTP
+
+Route53 bills HTTPS as an optional feature: $2/month for an endpoint outside
+AWS, on top of $0.75 for the check itself. Port 80 reaches the same Traefik
+over the same DNS record and port forwarding, so it
+shows the same home network, DNS and Traefik outages.
+A TCP check costs the same as HTTP but only proves that the port accepts
+connections, not that Traefik answers.
+
+## Why us-east-1, and why the topic is unencrypted
 
 Route53 health checks publish their CloudWatch metrics only in
 `us-east-1`, wherever the checked endpoint is, so this whole root runs
-there. That also rules out the workspace's shared customer managed key
-([`terraform-state`'s `shared_kms_key.tf`](https://github.com/KandlerLi/terraform-state/blob/main/shared_kms_key.tf)):
-it lives in `eu-central-1` and can't encrypt anything here. The SNS topic
-gets its own dedicated key instead (trivy AWS-0095/AWS-0136), referenced
-directly within this root. Its key policy lets CloudWatch Alarms publish
-to the encrypted topic, in the shape AWS documents for that case
-("Enable compatibility between event sources from AWS services and
-encrypted topics" in the SNS key management docs).
+there.
+
+The SNS topic has no encryption at rest (trivy AWS-0095, suppressed
+in `main.tf`). CloudWatch alarms can't publish to a topic encrypted with the
+AWS managed key, so encrypting it takes a customer managed key at $1/month or
+more. Its messages only say that a public hostname is down or up again, and
+they leave as plain email anyway.
 
 ## `alert_email` has no default
 
